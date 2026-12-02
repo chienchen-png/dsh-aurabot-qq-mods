@@ -1,7 +1,7 @@
 // 纯函数单测：不联网、不依赖插件源码。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import def, { parseCount, bingRealUrl, decode, parseFeed, zhihuRealId, linesOf, wordsOf, feedsOf } from '../index.mjs'
+import def, { parseCount, bingRealUrl, decode, parseFeed, zhihuRealId, linesOf, wordsOf, feedsOf, isTaskText } from '../index.mjs'
 
 test('模块元信息与默认值', () => {
   assert.equal(def.id, 'ai-brief')
@@ -62,4 +62,15 @@ test('linesOf / wordsOf / feedsOf', () => {
   assert.deepEqual(wordsOf('AI, 模型、芯片\n融资'), ['AI', '模型', '芯片', '融资'])
   assert.deepEqual(feedsOf({ feeds: 'https://x.com/rss|X 站' }), [['https://x.com/rss', 'X 站']])
   assert.deepEqual(feedsOf({ feeds: 'https://x.com/rss' }), [['https://x.com/rss', 'x.com']])
+})
+
+test('isTaskText 区分任务与闲聊', () => {
+  assert.equal(isTaskText('详细分析一下论坛速报第一条'), true)
+  assert.equal(isTaskText('最近 AI 有什么新消息'), true)
+  assert.equal(isTaskText('https://pd.qq.com/g/iloveswufe/post/abc'), true)
+  assert.equal(isTaskText('帮我找选课的帖子'), true)
+  assert.equal(isTaskText('在吗'), false)
+  assert.equal(isTaskText('哈哈哈'), false)
+  assert.equal(isTaskText('你好可爱'), false)
+  assert.equal(isTaskText('吃了吗'), false)
 })

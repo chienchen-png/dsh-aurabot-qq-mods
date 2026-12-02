@@ -8,9 +8,9 @@
     "AI资讯"
   ],
   "author": "chienchen-png",
-  "description": "早报/午报/晚报三合一：知乎热榜 + 全网热榜（微博/抖音/头条）+ 论坛热帖，带吐槽和完整链接",
+  "description": "早报/午报/晚报 + 论坛读帖（正文/评论/图片）+ 搜帖/相关帖 + 资讯检索；会判断任务模式，追问能分析",
   "requires": [],
-  "version": "2.2.1",
+  "version": "2.4.0",
   "category": "tool",
   "license": "MIT",
   "name": "AI 新闻推送",

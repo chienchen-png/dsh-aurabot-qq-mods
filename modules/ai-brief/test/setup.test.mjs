@@ -54,12 +54,15 @@ test('注册了 30 秒定时器', () => {
   assert.equal(timers[0].ms, 30000)
 })
 
-test('论坛启用时注册 forum_search 工具', () => {
+test('论坛启用时注册论坛工具与资讯工具', () => {
   assert.equal(tools.length, 1)
   const list = tools[0]({ chat: { kind: 'group' }, sessionId: 's' })
-  assert.equal(list.length, 1)
-  assert.equal(list[0].name, 'forum_search')
-  assert.deepEqual(list[0].required, ['query'])
+  const names = list.map((t) => t.name).sort()
+  assert.deepEqual(names, ['forum_post', 'forum_related', 'forum_search', 'news_search'])
+  const search = list.find((t) => t.name === 'forum_search')
+  assert.deepEqual(search.required, ['query'])
+  const post = list.find((t) => t.name === 'forum_post')
+  assert.deepEqual(post.required, ['url'])
 })
 
 test('消息钩子只接管口令，不拦普通聊天', async () => {

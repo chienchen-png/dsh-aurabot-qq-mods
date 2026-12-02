@@ -69,6 +69,17 @@ const DEFAULTS = {
   forumHeadless: true,
 }
 
+/** 判断一条消息是不是"要她做事"（分析/查/找/对比/追问简报/发链接）。 */
+export function isTaskText(text) {
+  const t = String(text || '').trim()
+  if (!t) return false
+  // 纯打招呼/寒暄/表情，不算任务
+  if (/^(在吗|在不在|你好|您好|早|早安|晚安|哈哈|哈哈哈|嘿嘿|可爱|吃了吗|干嘛呢|在干嘛|么么|贴贴|抱抱)[呀啊哦呢吧了吗]*[？?！!。~～]*$/.test(t)) return false
+  if (/(分析|总结|梳理|详细|展开|对比|评价|怎么看|为什么|什么意思|解释|查一下|查查|搜一下|搜搜|找一下|找找|有没有|帮我找|列一下|说说|讲讲|有什么新消息|最新消息|最近.*(新闻|消息|资讯))/.test(t)) return true
+  if (/(早报|晚报|论坛速报|简报|速报)/.test(t) && /(第|条|上面|刚才|你发|那个)/.test(t)) return true
+  if (/https?:\/\//.test(t)) return true
+  return false
+}
 export function linesOf(s) {
   return String(s || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
 }
@@ -214,7 +225,7 @@ function uniq(list) {
 export default {
   id: 'ai-brief',
   name: 'AI 新闻推送',
-  version: '2.2.1',
+  version: '2.4.0',
   api: 1,
   description: '每天早晚 AI 简报（Bing 新闻 + 知乎热榜 + 热榜）+ 中午论坛速报（腾讯频道校园论坛热帖），带链接和她的一句吐槽',
   panel: 'panel.js',
@@ -368,9 +379,10 @@ export default {
               const txt = document.body.innerText || '';
               const lines = txt.split('\\n').map(x => x.trim()).filter(Boolean);
               const at = lines.indexOf('热门');
-              const head = at > 0 ? lines.slice(0, at).join('\\n') : lines.slice(0, 12).join('\\n');
-              const views = (head.match(/浏览\\s*([\\d.,]+\\s*[万千k]?)/) || [])[1] || '';
-              const comments = (head.match(/评论\\s*([\\d.,]+\\s*[万千k]?)/) || [])[1] || '';
+              const head = at > 0 ? lines.slice(0, at) : lines.slice(0, 14);
+              const pick = (re) => { for (const l of head) { const m = l.match(re); if (m) return m[1] } return ''; };
+              const views = pick(/^浏览\\s*([\\d.,]+\\s*[万千k]?)/);
+              const comments = pick(/^评论\\s*([\\d.,]+\\s*[万千k]?)/);
               const sel = '.feed-content';
               const fc = document.querySelector(sel);
               const fcLines = fc ? (fc.innerText || '').split('\\n').map(x => x.trim()).filter(Boolean) : [];
@@ -487,6 +499,187 @@ export default {
         return { ok: true, message: `翻到 ${hits.length} 条和「${q}」相关的帖子：\n` + rows.join('\n') }
       } finally { await s.close() }
     }
+    // ── 帖子详情 / 图片理解 / 评论 ──
+    function mediaTypeOf(ctype, url) {
+      const ct = String(ctype || '').toLowerCase()
+      if (ct.includes('png')) return 'image/png'
+      if (ct.includes('webp')) return 'image/webp'
+      if (ct.includes('gif')) return 'image/gif'
+      if (ct.includes('jpeg') || ct.includes('jpg')) return 'image/jpeg'
+      const u = String(url || '').toLowerCase()
+      if (u.includes('.png')) return 'image/png'
+      if (u.includes('.webp')) return 'image/webp'
+      if (u.includes('.gif')) return 'image/gif'
+      return 'image/jpeg'
+    }
+    async function downloadImage(url) {
+      const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://pd.qq.com/' }, signal: AbortSignal.timeout(8000) })
+      if (!r.ok) throw new Error('HTTP ' + r.status)
+      const buf = Buffer.from(await r.arrayBuffer())
+      if (!buf.length || buf.length > 2 * 1024 * 1024) throw new Error('图片为空或过大')
+      return { data: buf.toString('base64'), mediaType: mediaTypeOf(r.headers.get('content-type'), url) }
+    }
+    async function describeImages(images) {
+      if (!images.length) return ''
+      const prompt = {
+        system: '你是图片理解助手。只客观描述图片里看到的内容，包括画面、人物动作，以及图片里的文字（尽量照抄关键文字）。不要评论、不要编造。',
+        text: '描述这几张图片，按顺序编号，每张 2~3 句。',
+        maxTokens: 500,
+      }
+      try {
+        const out = await api.ask({ ...prompt, images })
+        if (String(out || '').trim()) return String(out).trim()
+      } catch (e) { api.log?.debug?.('多图描述失败，逐张重试：' + (e?.message || e)) }
+      // 一张坏图不该拖垮全部：逐张描述，能读几张算几张
+      const parts = []
+      for (let i = 0; i < images.length; i++) {
+        try {
+          const one = await api.ask({
+            system: prompt.system,
+            text: `描述这张图片（第 ${i + 1} 张）：画面、人物动作、图中文字。`,
+            images: [images[i]],
+            maxTokens: 300,
+          })
+          if (String(one || '').trim()) parts.push(`第 ${i + 1} 张：` + String(one).trim())
+        } catch (e) { /* 这张跳过 */ }
+      }
+      return parts.join('\n')
+    }
+    /** 读一个帖子：正文 + 浏览/评论 + 图片描述 + 评论区 */
+    async function postDetail(url) {
+      const u = String(url || '').trim()
+      if (!/^https?:\/\//i.test(u)) return { ok: false, message: '要 http(s) 帖子链接' }
+      const s = await cdpSession(u)
+      try {
+        let ready = false
+        for (let i = 0; i < 30; i++) {
+          await sleep(500)
+          if (await evalIn(s, `!!document.querySelector('.feed-content')`)) { ready = true; break }
+        }
+        if (!ready) return { ok: false, message: '帖子没打开（可能需要登录或页面改版）' }
+        // 等图片懒加载出来
+        for (let i = 0; i < 12; i++) {
+          const n = await evalIn(s, `document.querySelectorAll('.feed-content img').length`)
+          if (n) break
+          await sleep(400)
+        }
+        await sleep(500)
+        const raw = await evalIn(s, `(() => {
+          const txt = document.body.innerText || '';
+          const lines = txt.split('\\n').map(x => x.trim()).filter(Boolean);
+          const at = lines.indexOf('热门');
+          const head = at > 0 ? lines.slice(0, at) : lines.slice(0, 14);
+          const pick = (re) => { for (const l of head) { const m = l.match(re); if (m) return m[1] } return ''; };
+          const views = pick(/^浏览\\s*([\\d.,]+\\s*[万千k]?)/);
+          const comments = pick(/^评论\\s*([\\d.,]+\\s*[万千k]?)/);
+          const fc = document.querySelector('.feed-content');
+          const fcLines = fc ? (fc.innerText || '').split('\\n').map(x => x.trim()).filter(Boolean) : [];
+          const dateAt = fcLines.findIndex(l => /^\\d{4}-\\d{2}-\\d{2}$/.test(l));
+          const body = (dateAt > 0 ? fcLines.slice(0, dateAt) : fcLines.slice(0, 2)).join(' ');
+          const images = fc ? [...fc.querySelectorAll('img')].map(i => i.getAttribute('data-src') || i.currentSrc || i.src).filter(u => u && /^https?:/i.test(u)).slice(0, 3) : [];
+          const items = [...document.querySelectorAll('.comment-list-item')].slice(0, 40).map(it => {
+            const name = it.querySelector('.comment-list-item__info__title-name');
+            const time = it.querySelector('.comment-list-item__info__title-time');
+            const rich = it.querySelector('.comment-richcontent');
+            const like = it.querySelector('.comment-list-item__like');
+            const rely = it.querySelector('.comment-list-item__rely');
+            return {
+              name: name ? name.innerText.trim() : '',
+              time: time ? time.innerText.trim() : '',
+              text: rich ? rich.innerText.replace(/\\s+/g, ' ').trim() : '',
+              like: like ? like.innerText.trim() : '',
+              rely: rely ? rely.innerText.trim() : '',
+            };
+          }).filter(x => x.text);
+          return JSON.stringify({ views, comments, body, images, items });
+        })()`)
+        const j = JSON.parse(raw || '{}')
+        const imgs = []
+        for (const src of (j.images || [])) {
+          try { imgs.push(await downloadImage(src)) } catch (e) { /* 坏图跳过 */ }
+        }
+        api.log?.debug?.(`forum_post：图片 ${imgs.length} 张，评论 ${(j.items || []).length} 条`)
+        const desc = await describeImages(imgs)
+        const rows = ['帖子正文：' + String(j.body || '').slice(0, 500)]
+        const stat = []
+        if (j.views) stat.push('浏览 ' + j.views)
+        if (j.comments) stat.push('评论 ' + j.comments)
+        if (stat.length) rows.push('数据：' + stat.join(' · '))
+        if (desc) rows.push('图片内容：' + desc)
+        if ((j.items || []).length) {
+          rows.push('评论区（前 ' + Math.min(20, j.items.length) + ' 条）：')
+          for (const c of j.items.slice(0, 20)) {
+            const meta = [c.time, c.like, c.rely].filter((x) => x && /\\d|万/.test(x)).join('，')
+            rows.push(`- ${c.name}${meta ? '（' + meta + '）' : ''}：${c.text.slice(0, 140)}`)
+          }
+        } else rows.push('评论区：没读到评论（可能没展开或需要登录）')
+        rows.push('链接：' + u)
+        return { ok: true, message: rows.join('\n') }
+      } finally { await s.close() }
+    }
+    /** 按关键词搜最新资讯（热榜 + 知乎热榜） */
+    async function newsSearch(keyword) {
+      const q = String(keyword || '').trim()
+      if (!q) return { ok: false, message: '关键词是空的' }
+      const out = []
+      const th = api.use?.('tophub')
+      if (th && typeof th.search === 'function') {
+        try {
+          const r = await th.search(q, { names: linesOf(cfg().hotNodes), liveNodes: 4 })
+          for (const h of (r?.hits || [])) out.push({ title: h.title, url: h.url, source: h.node || '热榜' })
+        } catch (e) { api.log?.debug?.('热榜搜索失败：' + (e?.message || e)) }
+      }
+      try {
+        const z = await zhihu()
+        for (const it of z) if (String(it.title).includes(q) && !out.some((x) => x.url === it.url)) out.push({ title: it.title, url: it.url, source: '知乎热榜' })
+      } catch (e) { /* 忽略 */ }
+      if (!out.length) return { ok: true, message: `没找到和「${q}」相关的最新内容` }
+      const rows = out.slice(0, 8).map((x, i) => `${i + 1}. ${x.title}（${x.source}）\n   ${x.url}`)
+      return { ok: true, message: `和「${q}」相关：\n` + rows.join('\n') }
+    }
+    /** 找和某个帖子相关的其他帖 */
+    async function forumRelated(url) {
+      const d = await postDetail(url)
+      if (!d.ok) return d
+      const text = String(d.message || '')
+      const bodyLine = (text.match(/帖子正文：(.+)/) || [])[1] || ''
+      const stop = /^(帖子|正文|图片|评论|数据|链接|内容|这条|那个|什么|怎么|真的|就是|然后|所以|但是|因为|可以|已经|一个|不是)/
+      const words = [...new Set((bodyLine.match(/[\u4e00-\u9fa5]{2,8}/g) || []).filter((w) => !stop.test(w)))]
+      // 先试标题里的长词，再试正文里的词；命中就返回
+      const tries = [...words.slice(0, 4), ...words.slice(4, 8).map((w) => w.slice(0, 4))]
+      for (const kw of [...new Set(tries)]) {
+        const r = await forumSearch(kw, 5)
+        if (r?.ok && /翻到/.test(String(r.message || ''))) return { ok: true, message: `和这个帖子相关的（按「${kw}」搜的）：\n` + String(r.message).replace(/^[^\n]*\n/, '') }
+      }
+      return { ok: true, message: '没找到明显相关的帖子' }
+    }
+    // ── 简报登记：她要知道自己发过什么 ──
+    function saveDigest(kind, items) {
+      if (!items || !items.length) return
+      try {
+        const st = load()
+        const day = dayKey(new Date())
+        st.digests = st.digests || {}
+        st.digests[day] = st.digests[day] || {}
+        st.digests[day][kind] = items.map((x, i) => ({ i: i + 1, title: String(x.title || '').slice(0, 80), url: String(x.url || ''), source: String(x.source || '') }))
+        const days = Object.keys(st.digests).sort()
+        while (days.length > 3) delete st.digests[days.shift()]
+        save(st)
+      } catch (e) { /* 忽略 */ }
+    }
+    function digestBlock() {
+      const st = load()
+      const d = st.digests && st.digests[dayKey(new Date())]
+      if (!d) return ''
+      const name = { morning: '早报', evening: '晚报', forum: '论坛速报' }
+      const rows = []
+      for (const k of ['morning', 'forum', 'evening']) {
+        if (!d[k] || !d[k].length) continue
+        rows.push(name[k] + '：' + d[k].map((x) => `${x.i}. ${x.title}（${x.url}）`).join('；'))
+      }
+      return rows.join('\n')
+    }
+
     async function composeForum(details) {
       const c = cfg()
       if (!details.length) return { picks: [] }
@@ -538,6 +731,7 @@ export default {
       const built = await composeForum(details)
       if (!built.picks.length) return { text: '' }
       const text = formatForum(built.picks)
+      saveDigest('forum', built.picks.map((p) => ({ title: p.d.body, url: p.d.href, source: '论坛' })))
       if (chatId) {
         try { await api.sendText(chatId, text) } catch (e) { api.log?.warn?.('发论坛速报失败：' + (e?.message || e)) }
       }
@@ -622,7 +816,7 @@ export default {
       if (!picks.length) picks = top.slice(0, n).map((item) => ({ item, comment: '', tag: '热点' }))
 
       return {
-        picks: picks.map((p) => ({ title: p.item.title, comment: p.comment, tag: p.tag || '热点', url: p.item.url })),
+        picks: picks.map((p) => ({ title: p.item.title, comment: p.comment, tag: p.tag || '热点', url: p.item.url, source: p.item.source || '' })),
         tomorrow,
       }
     }
@@ -659,6 +853,7 @@ export default {
       const text = await formatBrief(kind, built.picks, built.tomorrow)
       const urls = built.picks.map((p) => p.url)
       saveDayText(kind, text)
+      saveDigest(kind, built.picks.map((p) => ({ title: p.title, url: p.url, source: p.source })))
       if (chatId) {
         if (c.banner !== false) {
           try { await api.sendText(chatId, kind === 'morning' ? '早报来了。' : '晚报来了。') } catch (e) {}
@@ -769,6 +964,14 @@ export default {
       const q = api.core?.http?.query?.(req) || {}
       return forumSearch(String(q.q || ''), Number(q.limit) || 5)
     })
+    api.route('/forum/post', async (req) => {
+      const q = api.core?.http?.query?.(req) || {}
+      return postDetail(String(q.url || ''))
+    })
+    api.route('/news/search', async (req) => {
+      const q = api.core?.http?.query?.(req) || {}
+      return newsSearch(String(q.q || ''))
+    })
     api.route('/forum/preview', async () => {
       try {
         const details = await forumPosts()
@@ -850,21 +1053,84 @@ export default {
         return { ok: true }
       } catch (e) { return { ok: false, message: e.message } }
     })
+    // 记录每个聊天最近一次"任务型"消息（避免拿历史消息误触发）
+    const pendingTask = new Map()
+    api.on('message', (msg) => {
+      if (!msg) return undefined
+      const key = String(msg.chatId || '')
+      if (isTaskText(msg.text)) pendingTask.set(key, Date.now())
+      return undefined
+    })
+    // 任务模式提示：用户追问简报/带链接/要分析时，把「她今天发过什么」和工具要求注入这一轮
+    api.on('prompt', async (content, info) => {
+      if (!Array.isArray(content)) return
+      try {
+        const chatId = String(info?.chat?.chatId || '')
+        const recent = pendingTask.get(chatId) && Date.now() - pendingTask.get(chatId) < 3 * 60_000
+        const texts = content.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')).join('\n')
+        const tasky = Boolean(recent) || /https?:\/\//.test(texts)
+        if (!tasky) return
+        pendingTask.delete(chatId)
+        const d = digestBlock()
+        const block = {
+          type: 'text',
+          text: `【这轮可能是任务模式】\n${d ? '你今天发过的简报：\n' + d + '\n' : ''}可用工具：forum_post（读帖子正文/评论/图片）、forum_search（搜帖子）、news_search（搜最新资讯）、forum_related（找相关帖）。\n要求：先查再答；分 2~4 条发，每条 3~4 句，总长不超过 300 字；没查到就说没查到，不要编。`,
+        }
+        return [block, ...content]
+      } catch (e) { return }
+    })
     api.every(30_000, tick, 'AI 早报晚报')
     // 给她一个「翻论坛找帖子」的工具，群友让她找东西时用
     api.tool(() => {
-      if (cfg().forumEnabled === false) return []
-      return [api.defineTool({
-        name: 'forum_search',
-        description: '在校园论坛里按关键词翻帖子，标题和正文都会搜。群友让你找论坛里的某条消息、某个话题时用，返回匹配的帖子和链接。',
-        properties: {
-          query: { type: 'string', description: '要搜的关键词，比如 食堂、选课、二手' },
-          limit: { type: 'integer', description: '最多返回几条，默认 5' },
-        },
-        required: ['query'],
-        slow: '正在翻论坛…',
-        execute: async ({ query, limit }) => forumSearch(query, limit),
-      })]
+      const tools = []
+      if (cfg().forumEnabled !== false) {
+        tools.push(
+          api.defineTool({
+            name: 'forum_search',
+            description: '在校园论坛里按关键词翻帖子，标题和正文都会搜。群友让你找论坛里的某条消息、某个话题时用，返回匹配的帖子和链接。',
+            properties: {
+              query: { type: 'string', description: '要搜的关键词，比如 食堂、选课、二手' },
+              limit: { type: 'integer', description: '最多返回几条，默认 5' },
+            },
+            required: ['query'],
+            slow: '正在翻论坛…',
+            execute: async ({ query, limit }) => forumSearch(query, limit),
+          }),
+          api.defineTool({
+            name: 'forum_post',
+            description: '打开一个论坛帖子细看：正文、浏览/评论数、评论区（含回复），如果帖子有图片还会看图并描述图片内容。群友让你分析某个帖子、问帖子下面在聊什么时用。',
+            properties: {
+              url: { type: 'string', description: '帖子链接（pd.qq.com/g/.../post/...）' },
+            },
+            required: ['url'],
+            slow: '正在读帖子…',
+            execute: async ({ url }) => postDetail(url),
+          }),
+          api.defineTool({
+            name: 'forum_related',
+            description: '找一个论坛帖子的相关帖：从帖子里提关键词，再在论坛里搜同类帖子。群友让你「找找相关的」「还有没有类似的」时用。',
+            properties: {
+              url: { type: 'string', description: '帖子链接' },
+            },
+            required: ['url'],
+            slow: '正在找相关帖…',
+            execute: async ({ url }) => forumRelated(url),
+          }),
+        )
+      }
+      tools.push(
+        api.defineTool({
+          name: 'news_search',
+          description: '按关键词搜最近的热点资讯（全网热榜 + 知乎热榜），返回标题、来源和链接。群友问「最近 AI 有什么新消息」这类问题时用。',
+          properties: {
+            keyword: { type: 'string', description: '关键词，比如 AI、Claude、特斯拉' },
+          },
+          required: ['keyword'],
+          slow: '正在查最新资讯…',
+          execute: async ({ keyword }) => newsSearch(keyword),
+        }),
+      )
+      return tools
     })
     api.command({ name: '早报', desc: '发今天的 AI 早报（主人可用）', run: async (arg, msg) => {
       const t = dayText('morning')

@@ -3,7 +3,7 @@
 > 一个给 QQ 机器人用的「新闻三连」模块：**早报 / 午报 / 晚报**，自动抓取、筛选、总结并推送到群里。
 
 - 作者：[@chienchen-png](https://github.com/chienchen-png)
-- 仓库：https://github.com/chienchen-png/Product-DSH-Ai-brief
+- 仓库：https://github.com/chienchen-png/DSH-Ai-Brief
 - 模块市场：在 Aurabot 面板「市场」里搜 **AI 新闻推送** 即可安装
 
 ---
@@ -99,6 +99,16 @@ ai-brief/
 
 MIT License，欢迎 issue / PR。
 
+
+## 会做事（不止聊天）
+
+- **读帖子**：`forum_post(url)` 读正文、浏览/评论数、评论区（含回复）、帖子图片（视觉模型描述）
+- **搜帖子**：`forum_search(query)` 关键词翻论坛
+- **找相关帖**：`forum_related(url)` 按帖子内容找同类
+- **查资讯**：`news_search(keyword)` 搜全网热榜 + 知乎热榜
+- **任务模式**：当有人让你分析/总结/查/找/对比、引用你发的简报、或发来链接时，先调工具再回答；
+  分 2~4 条短消息，每条 3~4 句，总长 ≤300 字。闲聊仍保持短句。
+- **记得自己发过什么**：早报/晚报/论坛速报的条目会登记，追问时能引用。
 ## 测试
 
 ```sh
